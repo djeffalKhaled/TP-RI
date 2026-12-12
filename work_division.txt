@@ -1,0 +1,24 @@
+Evaluation Metrics (metrics.py) :
+- 
+- 
+
+Indexing and Preprocessing (indexxing.py) :
+- 
+
+Retrieval Models (/models) :
+- Language : 
+- BIR :
+- VSM+LSI :
+- LTR : 
+
+Evaluation : 
+- 
+
+UI/UX :
+- 
+-
+
+Report :
+- 
+- 
+-
