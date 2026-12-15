@@ -1,18 +1,4 @@
-"""
-evaluation.py - Lab 5, Task 1: evaluate all retrieval models on MED.QRY / MED.REL
-
-Run:  python evaluation.py
-Needs: the index files produced by indexing.py (in data/), plus documents/MED.QRY and documents/MED.REL.
-Outputs (folder results/):
-    metrics_per_query.csv      every metric, for every (model, query)
-    metrics_summary.csv        mean over queries per model (MAP, interpolated MAP, ...)
-    gain_ndcg20_first10.csv    Gain (%) on nDCG@20, first 10 queries
-    pr_curve_q<ID>.png         Precision-Recall curve of the chosen query, all models
-    interp_pr_curve_q<ID>.png  Interpolated PR curve (11 points) of the chosen query
-    pr_curve_mean.png          Mean Precision-Recall curve over all queries
-    interp_pr_curve_mean.png   Mean interpolated PR curve over all queries
-    bar_*.png                  One bar chart per metric (precision, recall, F1, P@K, MAP, nDCG, ..., Gain)
-"""
+# Evaluates all RI models on MED.QRY / MED.REL
 import os
 import time
 
@@ -27,72 +13,108 @@ from models.vsm import VSM
 from models.lsi import LSI
 from models.bir import BIR, ExtendedBIR, BM25
 from models.language_model import all_language_models
+from models.ltr import LTR
+from metrics import (precision, recall, f1_score, precision_at_k, r_precision, reciprocal_rank,
+                     average_precision, mean_average_precision, interpolated_precision_recall,
+                     interpolated_map, dcg_at_k, ndcg_at_k)
 
-# ------------------------------------------------------------------
-# Settings
-# ------------------------------------------------------------------
+# setup variables --------------------------------------------
 RESULTS_DIR = "results"
-INDEX_DIR = "data"         # folder holding the index files built by indexing.py
-K_PRF = 20                 # cutoff used for Precision, Recall and F1 (single numbers)
-K_PREC = (5, 10)           # P@K
-K_DCG = 20                 # DCG@20 / nDCG@20
-PLOT_QUERY = 1             # query used for the per-query PR plots
-GAIN_N_QUERIES = 10        # Gain (%) computed on the first 10 queries
-GAIN_BASELINE = "VSM (Cosine)"   # model the gain is measured against
-RECALL_POINTS = np.linspace(0, 1, 11)   # 0.0, 0.1, ..., 1.0
+INDEX_DIR = "data"
+K_PRF = 20          # cutoff for Precision / Recall / F1-Score
+K_PREC = (5, 10)    # P@K
+K_DCG = 20          # DCG@K and nDCG@K
+PLOT_QUERY = 1
+GAIN_N_QUERIES = 10
+GAIN_BASELINE = "VSM (Cosine)"
+RECALL_POINTS = np.linspace(0, 1, 11)
 
 
 # ------------------------------------------------------------------
 # Metrics for ONE ranked list
 # ------------------------------------------------------------------
-def evaluate_ranking(ranked_ids, relevant):
+def evaluate_ranking(ranked, relevant):
     """
-    ranked_ids : list of doc ids, best first (full ranking of the collection)
-    relevant   : set of relevant doc ids for the query
-    Returns (dict of scalar metrics, (recall array, precision array, interp. precision at 11 pts))
+    ranked   : list of doc ids, best first (full ranking of the collection)
+    relevant : set of relevant doc ids for the query
+    Returns (dict of scalar metrics, (recall array, precision array, interpolated precision at 11 points))
     """
-    n = len(ranked_ids)
-    R = len(relevant)
-    rel = np.array([1.0 if d in relevant else 0.0 for d in ranked_ids])
-    cum = np.cumsum(rel)
-    ranks = np.arange(1, n + 1)
-    prec = cum / ranks                       # precision after each rank
-    rec = cum / R if R else np.zeros(n)      # recall after each rank
+    top = ranked[:K_PRF]
+    grades = {d: 1 for d in relevant}                 # binary relevance for DCG / nDCG
+    _, interp11 = interpolated_precision_recall(ranked, relevant)
 
-    def at(k, arr):
-        return float(arr[min(k, n) - 1])
-
-    m = {}
-    # Precision / Recall / F1 at cutoff K_PRF
-    p, r = at(K_PRF, prec), at(K_PRF, rec)
-    m[f"Precision@{K_PRF}"] = p
-    m[f"Recall@{K_PRF}"] = r
-    m[f"F1@{K_PRF}"] = 2 * p * r / (p + r) if (p + r) > 0 else 0.0
-    # P@K
+    m = {
+        "Precision": precision(top, relevant),
+        "Recall": recall(top, relevant),
+        "F1-Score": f1_score(top, relevant),
+    }
     for k in K_PREC:
-        m[f"P@{k}"] = at(k, prec)
-    # R-Precision
-    m["R-Precision"] = at(R, prec) if R else 0.0
-    # Reciprocal Rank
-    first = np.where(rel > 0)[0]
-    m["RR"] = 1.0 / (first[0] + 1) if len(first) else 0.0
-    # Average Precision
-    m["AP"] = float((prec * rel).sum() / R) if R else 0.0
-    # Interpolated precision (monotone envelope) and its 11-point values
-    p_interp = np.maximum.accumulate(prec[::-1])[::-1]
-    interp11 = np.zeros(len(RECALL_POINTS))
-    for i, level in enumerate(RECALL_POINTS):
-        idx = np.where(rec >= level - 1e-12)[0]
-        interp11[i] = p_interp[idx[0]] if len(idx) else 0.0
-    m["Interpolated AP"] = float(interp11.mean())
-    # DCG@K and nDCG@K (binary gains)
-    kk = min(K_DCG, n)
-    discounts = 1.0 / np.log2(np.arange(2, kk + 2))
-    dcg = float((rel[:kk] * discounts).sum())
-    ideal = float(discounts[:min(R, kk)].sum())
-    m[f"DCG@{K_DCG}"] = dcg
-    m[f"nDCG@{K_DCG}"] = dcg / ideal if ideal > 0 else 0.0
-    return m, (rec, prec, interp11)
+        m[f"P@{k}"] = precision_at_k(ranked, relevant, k)
+    m["R-Precision"] = r_precision(ranked, relevant)
+    m["RR"] = reciprocal_rank(ranked, relevant)
+    m["AP"] = average_precision(ranked, relevant)
+    m["Interpolated AP"] = float(np.mean(interp11))
+    m[f"DCG@{K_DCG}"] = dcg_at_k(ranked, grades, K_DCG)
+    m[f"nDCG@{K_DCG}"] = ndcg_at_k(ranked, grades, K_DCG)
+
+    # Raw precision-recall points (one per rank), used for the Precision-Recall curve
+    found = np.cumsum([d in relevant for d in ranked])
+    prec = found / np.arange(1, len(ranked) + 1)
+    rec = found / len(relevant) if relevant else np.zeros(len(ranked))
+    return m, (rec, prec, np.array(interp11))
+
+
+# ------------------------------------------------------------------
+# Running the models and aggregating the results
+# ------------------------------------------------------------------
+def evaluate_models(idx, models, queries, qrels, qids):
+    """models: [(name, model)]. Returns per-query metrics, curves, scores and rankings."""
+    collection = set(idx.doc_ids)
+    rel_sets = {q: qrels[q] & collection for q in qids}
+    rows, curves, scores, rankings = [], {}, {}, {}
+    for qid in qids:
+        terms = preprocess(queries[qid])
+        for name, m in models:
+            sc = m.score(terms, qid=qid)
+            ranked = [d for d, _ in rank_docs(idx, sc)]
+            metrics, curves[(name, qid)] = evaluate_ranking(ranked, rel_sets[qid])
+            rows.append({"Model": name, "Query": qid, "#Relevant": len(rel_sets[qid]), **metrics})
+            scores[(name, qid)], rankings[(name, qid)] = sc, ranked
+    return dict(per_query=pd.DataFrame(rows), curves=curves, scores=scores,
+                rankings=rankings, rel_sets=rel_sets)
+
+
+def summarize(res, names, qids):
+    """Mean of every metric over the queries. MAP and the mean 11-point curve use metrics.py."""
+    per_query = res["per_query"]
+    metric_cols = [c for c in per_query.columns if c not in ("Model", "Query", "#Relevant")]
+    summary = (per_query.groupby("Model", sort=False)[metric_cols].mean()
+               .rename(columns={"AP": "MAP", "Interpolated AP": "Interpolated MAP"}))
+    mean_interp = {}
+    for name in names:
+        results = {q: res["rankings"][(name, q)] for q in qids}
+        summary.loc[name, "MAP"] = mean_average_precision(results, res["rel_sets"])
+        mean_interp[name] = np.array(interpolated_map(results, res["rel_sets"]))
+        summary.loc[name, "Interpolated MAP"] = mean_interp[name].mean()
+    return summary, mean_interp
+
+
+def gain_table(per_query, qids):
+    """Gain (%) on nDCG@K_DCG over the first GAIN_N_QUERIES queries, versus GAIN_BASELINE."""
+    ncol = f"nDCG@{K_DCG}"
+    first = qids[:GAIN_N_QUERIES]
+    ndcg_first = per_query[per_query["Query"].isin(first)].groupby("Model", sort=False)[ncol].mean()
+    base = ndcg_first[GAIN_BASELINE]
+    return pd.DataFrame({
+        f"mean {ncol} (first {len(first)} queries)": ndcg_first,
+        f"Gain (%) vs {GAIN_BASELINE}": (ndcg_first - base) / base * 100 if base > 0 else np.nan,
+    })
+
+
+def mean_raw_curves(curves, names, qids):
+    """Average (recall, precision) at each rank over all queries."""
+    return {n: (np.mean([curves[(n, q)][0] for q in qids], axis=0),
+                np.mean([curves[(n, q)][1] for q in qids], axis=0)) for n in names}
 
 
 # ------------------------------------------------------------------
@@ -159,6 +181,7 @@ SHORT_NAMES = {
     "LM - Add-1 (Laplace)": "LM Add-1",
     "LM - Jelinek-Mercer (lambda=0.2)": "LM Jelinek-Mercer",
     "LM - Dirichlet": "LM Dirichlet",
+    "LTR (Ranking SVM)": "LTR",
 }
 
 
@@ -203,9 +226,9 @@ def bar_chart(values, title, path, fmt="{:.3f}", signed=False):
 
 def make_bar_charts(summary, gain):
     charts = [
-        (f"Precision@{K_PRF}", f"Precision at K={K_PRF}", "bar_precision"),
-        (f"Recall@{K_PRF}", f"Recall at K={K_PRF}", "bar_recall"),
-        (f"F1@{K_PRF}", f"F1-Score at K={K_PRF}", "bar_f1"),
+        ("Precision", f"Precision at K={K_PRF}", "bar_precision"),
+        ("Recall", f"Recall at K={K_PRF}", "bar_recall"),
+        ("F1-Score", f"F1-Score at K={K_PRF}", "bar_f1"),
         ("P@5", "Precision@5", "bar_p_at_5"),
         ("P@10", "Precision@10", "bar_p_at_10"),
         ("R-Precision", "R-Precision", "bar_r_precision"),
@@ -234,73 +257,42 @@ def main():
         tf_path=f"{INDEX_DIR}/TF_matrix.npy",
         tfidf_path=f"{INDEX_DIR}/TFIDF_matrix.npy",
     )
-    queries = read_queries()
-    qrels = read_qrels()
+    queries, qrels = read_queries(), read_qrels()
     collection = set(idx.doc_ids)
 
     # Queries that have at least one relevant document
     qids = [q for q in sorted(queries) if qrels.get(q) and (qrels[q] & collection)]
     print(f"{len(qids)} queries evaluated, {idx.N} documents, {idx.V} terms")
 
-    # The 11 
-    # models of the lab, with their display names defined here
-    # (evaluation.py does not depend on a .name attribute inside the model classes)
+    # The 12 models of the lab, with their display names defined here
     t0 = time.time()
-    lm_names = [
-        "LM - MLE",
-        "LM - Add-1 (Laplace)",
-        "LM - Jelinek-Mercer (lambda=0.2)",
-        "LM - Dirichlet",
-    ]
+    vsm, lsi = VSM(idx), LSI(idx, k=100)
+    bir, bir_rel = BIR(idx, qrels, use_relevance=False), BIR(idx, qrels, use_relevance=True)
+    ebir, ebir_rel = ExtendedBIR(idx, qrels, use_relevance=False), ExtendedBIR(idx, qrels, use_relevance=True)
+    bm25 = BM25(idx, k1=1.2, b=0.75)
+    lms = all_language_models(idx)
+    ltr = LTR(idx, [vsm, lsi, bir, ebir, bm25] + lms, queries, qrels)   # combines the other models' scores
     models = [
-        ("VSM (Cosine)", VSM(idx)),
-        ("LSI (k=100)", LSI(idx, k=100)),
-        ("BIR without relevance", BIR(idx, qrels, use_relevance=False)),
-        ("BIR with relevance", BIR(idx, qrels, use_relevance=True)),
-        ("Extended BIR without relevance", ExtendedBIR(idx, qrels, use_relevance=False)),
-        ("Extended BIR with relevance", ExtendedBIR(idx, qrels, use_relevance=True)),
-        ("BM25 (k1=1.2, b=0.75)", BM25(idx, k1=1.2, b=0.75)),
-    ] + list(zip(lm_names, all_language_models(idx)))
+        ("VSM (Cosine)", vsm), ("LSI (k=100)", lsi),
+        ("BIR without relevance", bir), ("BIR with relevance", bir_rel),
+        ("Extended BIR without relevance", ebir), ("Extended BIR with relevance", ebir_rel),
+        ("BM25 (k1=1.2, b=0.75)", bm25),
+        ("LM - MLE", lms[0]), ("LM - Add-1 (Laplace)", lms[1]),
+        ("LM - Jelinek-Mercer (lambda=0.2)", lms[2]), ("LM - Dirichlet", lms[3]),
+        ("LTR (Ranking SVM)", ltr),
+    ]
+    names = [n for n, _ in models]
     print(f"{len(models)} models ready ({time.time() - t0:.1f}s)")
 
-    rows = []
-    interp_store = {name: [] for name, _ in models}     # per query 11-pt interpolated precision
-    rawcurve_store = {name: [] for name, _ in models}   # per query (recall, precision) over all ranks
-    plot_raw, plot_interp_q = {}, {}
-
-    for qid in qids:
-        terms = preprocess(queries[qid])
-        relevant = qrels[qid] & collection
-        for name, m in models:
-            scores = m.score(terms, qid=qid)
-            ranked = [d for d, _ in rank_docs(idx, scores)]
-            metrics, (rec, prec, interp11) = evaluate_ranking(ranked, relevant)
-            rows.append({"Model": name, "Query": qid, "#Relevant": len(relevant), **metrics})
-            interp_store[name].append(interp11)
-            rawcurve_store[name].append((rec, prec))
-            if qid == PLOT_QUERY:
-                plot_raw[name] = (rec, prec)
-                plot_interp_q[name] = interp11
-
-    # ---------------- Tables ----------------
-    per_query = pd.DataFrame(rows)
+    # ---------------- Evaluation + tables ----------------
+    res = evaluate_models(idx, models, queries, qrels, qids)
+    per_query = res["per_query"]
     per_query.to_csv(f"{RESULTS_DIR}/metrics_per_query.csv", index=False)
 
-    metric_cols = [c for c in per_query.columns if c not in ("Model", "Query", "#Relevant")]
-    summary = per_query.groupby("Model", sort=False)[metric_cols].mean()
-    summary = summary.rename(columns={"AP": "MAP", "Interpolated AP": "Interpolated MAP"})
+    summary, mean_interp = summarize(res, names, qids)
     summary.to_csv(f"{RESULTS_DIR}/metrics_summary.csv")
 
-    # Gain (%) on nDCG@20 - first 10 queries, versus GAIN_BASELINE
-    ncol = f"nDCG@{K_DCG}"
-    first = qids[:GAIN_N_QUERIES]
-    sub = per_query[per_query["Query"].isin(first)]
-    ndcg_first = sub.groupby("Model", sort=False)[ncol].mean()
-    base = ndcg_first[GAIN_BASELINE]
-    gain = pd.DataFrame({
-        f"mean {ncol} (first {len(first)} queries)": ndcg_first,
-        f"Gain (%) vs {GAIN_BASELINE}": (ndcg_first - base) / base * 100 if base > 0 else np.nan,
-    })
+    gain = gain_table(per_query, qids)
     gain.to_csv(f"{RESULTS_DIR}/gain_ndcg20_first10.csv")
 
     pd.set_option("display.width", 250)
@@ -311,28 +303,22 @@ def main():
     print(gain.round(4).to_string())
 
     # ---------------- Plots ----------------
-    if plot_raw:
-        plot_pr(plot_raw, f"Precision-Recall curve - Query {PLOT_QUERY}",
+    curves = res["curves"]
+    if PLOT_QUERY in qids:
+        plot_pr({n: curves[(n, PLOT_QUERY)][:2] for n in names},
+                f"Precision-Recall curve - Query {PLOT_QUERY}",
                 f"{RESULTS_DIR}/pr_curve_q{PLOT_QUERY}.png")
-        plot_interp(plot_interp_q, f"Interpolated Precision-Recall curve - Query {PLOT_QUERY}",
+        plot_interp({n: curves[(n, PLOT_QUERY)][2] for n in names},
+                    f"Interpolated Precision-Recall curve - Query {PLOT_QUERY}",
                     f"{RESULTS_DIR}/interp_pr_curve_q{PLOT_QUERY}.png")
 
-    # Mean PR curve: average (recall, precision) at each rank over all queries
-    mean_raw = {}
-    for name, lst in rawcurve_store.items():
-        mean_raw[name] = (np.mean([r for r, _ in lst], axis=0),
-                          np.mean([p for _, p in lst], axis=0))
-    plot_pr(mean_raw, f"Mean Precision-Recall curve ({len(qids)} queries)",
+    plot_pr(mean_raw_curves(curves, names, qids),
+            f"Mean Precision-Recall curve ({len(qids)} queries)",
             f"{RESULTS_DIR}/pr_curve_mean.png")
-
-    # Mean interpolated PR curve
-    mean_interp = {name: np.mean(v, axis=0) for name, v in interp_store.items()}
     plot_interp(mean_interp, f"Mean interpolated Precision-Recall curve ({len(qids)} queries)",
                 f"{RESULTS_DIR}/interp_pr_curve_mean.png")
 
-    # Bar charts comparing the models
     make_bar_charts(summary, gain)
-
     print(f"\nAll results saved in '{RESULTS_DIR}/'")
 
 

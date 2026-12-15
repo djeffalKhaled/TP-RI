@@ -1,16 +1,4 @@
-"""
-streamlitUI.py - Lab 5, Task 2: simple web UI to explore the retrieval models on MEDLINE
-
-Run (from the project root, next to evaluation.py):
-    pip install streamlit
-    streamlit run streamlitUI.py
-
-The UI lets you:
-    - select a query of MED.QRY
-    - see the ranked results of any model for that query
-    - see the evaluation metrics (for the selected query and averaged over all queries)
-    - see the Precision-Recall curves and the interpolated Precision-Recall curves
-"""
+# streamlit run streamlitUI.py
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -22,32 +10,56 @@ from models.lsi import LSI
 from models.bir import BIR, ExtendedBIR, BM25
 from models.language_model import all_language_models
 from models.ltr import LTR
-from evaluation import (evaluate_ranking, RECALL_POINTS, INDEX_DIR, K_DCG, K_PRF,
-                        GAIN_N_QUERIES, GAIN_BASELINE, SHORT_NAMES, BAR_COLOR, NEG_COLOR)
+from evaluation import (RECALL_POINTS, INDEX_DIR, K_DCG, K_PRF,
+                        GAIN_BASELINE, SHORT_NAMES, BAR_COLOR, NEG_COLOR)
+from metrics import (precision, recall, f1_score, precision_at_k, r_precision, reciprocal_rank,
+                     average_precision, mean_average_precision, interpolated_precision_recall,
+                     interpolated_map, dcg_at_k, ndcg_at_k)
 
-st.set_page_config(page_title="MEDLINE - IR Systems Evaluation", layout="wide")
+st.set_page_config(page_title="Information Retrieval Practical Project", layout="wide")
+NDCG = f"nDCG@{K_DCG}"
+GAIN_N_QUERIES = 10  # gain (%) uses the first 10 queries of MED.QRY (I1-I10)
+HILITE = "rgba(56, 132, 255, 0.16)"  # soft translucent blue, works in light and dark themes
 
 
-# ------------------------------------------------------------------
-# Data loading + running all models (computed once, then cached)
-# ------------------------------------------------------------------
+# Loading docs and running models -------------------
 def read_docs(path):
     """MED.ALL -> {doc_id: abstract text}"""
-    docs, doc_id, buf, in_text = {}, None, [], False
+    docs, doc_id, in_text = {}, None, False
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         for line in f:
             if line.startswith(".I"):
-                if doc_id is not None:
-                    docs[doc_id] = " ".join(buf).strip()
-                doc_id = int(line.split()[1])
-                buf, in_text = [], False
+                doc_id, in_text = int(line.split()[1]), False
+                docs[doc_id] = []
             elif line.startswith(".W"):
                 in_text = True
             elif in_text:
-                buf.append(line.strip())
-    if doc_id is not None:
-        docs[doc_id] = " ".join(buf).strip()
-    return docs
+                docs[doc_id].append(line.strip())
+    return {d: " ".join(t).strip() for d, t in docs.items()}
+
+
+def query_metrics(ranked, relevant):
+    top, grades = ranked[:K_PRF], {d: 1 for d in relevant}
+    _, interp = interpolated_precision_recall(ranked, relevant)
+    found, precs, recs = 0, [], []
+    for i, d in enumerate(ranked, 1):          # raw precision-recall points
+        found += d in relevant
+        precs.append(found / i)
+        recs.append(found / len(relevant))
+    metrics = {
+        "Precision": precision(top, relevant),
+        "Recall": recall(top, relevant),
+        "F1-Score": f1_score(top, relevant),
+        "P@5": precision_at_k(ranked, relevant, 5),
+        "P@10": precision_at_k(ranked, relevant, 10),
+        "AP": average_precision(ranked, relevant),
+        "Interpolated AP": float(np.mean(interp)),
+        "R-Precision": r_precision(ranked, relevant),
+        "RR": reciprocal_rank(ranked, relevant),
+        f"DCG@{K_DCG}": dcg_at_k(ranked, grades, K_DCG),
+        NDCG: ndcg_at_k(ranked, grades, K_DCG),
+    }
+    return metrics, (recs, precs, interp)
 
 
 @st.cache_resource(show_spinner="Loading the index and training the models (first launch only)...")
@@ -61,7 +73,6 @@ def load_all():
     collection = set(idx.doc_ids)
     qids = [q for q in sorted(queries) if qrels.get(q) and (qrels[q] & collection)]
 
-    # Same models, same names and same parameters as evaluation.py
     vsm, lsi = VSM(idx), LSI(idx, k=100)
     bir, bir_rel = BIR(idx, qrels, use_relevance=False), BIR(idx, qrels, use_relevance=True)
     ebir, ebir_rel = ExtendedBIR(idx, qrels, use_relevance=False), ExtendedBIR(idx, qrels, use_relevance=True)
@@ -69,118 +80,93 @@ def load_all():
     lms = all_language_models(idx)
     ltr = LTR(idx, [vsm, lsi, bir, ebir, bm25] + lms, queries, qrels)
     models = [
-        ("VSM (Cosine)", vsm),
-        ("LSI (k=100)", lsi),
-        ("BIR without relevance", bir),
-        ("BIR with relevance", bir_rel),
-        ("Extended BIR without relevance", ebir),
-        ("Extended BIR with relevance", ebir_rel),
+        ("VSM (Cosine)", vsm), ("LSI (k=100)", lsi),
+        ("BIR without relevance", bir), ("BIR with relevance", bir_rel),
+        ("Extended BIR without relevance", ebir), ("Extended BIR with relevance", ebir_rel),
         ("BM25 (k1=1.2, b=0.75)", bm25),
-        ("LM - MLE", lms[0]),
-        ("LM - Add-1 (Laplace)", lms[1]),
-        ("LM - Jelinek-Mercer (lambda=0.2)", lms[2]),
-        ("LM - Dirichlet", lms[3]),
+        ("LM - MLE", lms[0]), ("LM - Add-1 (Laplace)", lms[1]),
+        ("LM - Jelinek-Mercer (lambda=0.2)", lms[2]), ("LM - Dirichlet", lms[3]),
         ("LTR (Ranking SVM)", ltr),
     ]
 
-    rows, scores, curves = [], {}, {}
+    rows, scores, curves, rankings = [], {}, {}, {}
+    rel_sets = {q: qrels[q] & collection for q in qids}
     for qid in qids:
         terms = preprocess(queries[qid])
-        relevant = qrels[qid] & collection
         for name, m in models:
             sc = m.score(terms, qid=qid)
             ranked = [d for d, _ in rank_docs(idx, sc)]
-            metrics, (rec, prec, interp11) = evaluate_ranking(ranked, relevant)
-            rows.append({"Model": name, "Query": qid, "#Relevant": len(relevant), **metrics})
-            scores[(name, qid)] = sc
-            curves[(name, qid)] = (rec, prec, interp11)
+            metrics, curves[(name, qid)] = query_metrics(ranked, rel_sets[qid])
+            rows.append({"Model": name, "Query": qid, **metrics})
+            scores[(name, qid)], rankings[(name, qid)] = sc, ranked
 
     per_query = pd.DataFrame(rows)
-    metric_cols = [c for c in per_query.columns if c not in ("Model", "Query", "#Relevant")]
-    summary = per_query.groupby("Model", sort=False)[metric_cols].mean()
-    summary = summary.rename(columns={"AP": "MAP", "Interpolated AP": "Interpolated MAP"})
+    metric_cols = [c for c in per_query.columns if c not in ("Model", "Query")]
+    summary = (per_query.groupby("Model", sort=False)[metric_cols].mean()
+               .rename(columns={"AP": "MAP", "Interpolated AP": "Interpolated MAP"}))
 
-    ncol = f"nDCG@{K_DCG}"
-    first = qids[:GAIN_N_QUERIES]
-    ndcg_first = per_query[per_query["Query"].isin(first)].groupby("Model", sort=False)[ncol].mean()
+    mean_interp = {}
+    for name, _ in models:
+        results = {q: rankings[(name, q)] for q in qids}
+        summary.loc[name, "MAP"] = mean_average_precision(results, rel_sets)
+        mean_interp[name] = interpolated_map(results, rel_sets)
+        summary.loc[name, "Interpolated MAP"] = np.mean(mean_interp[name])
+
+    first = [q for q in qids if q <= GAIN_N_QUERIES]  # I1 - I10
+    ndcg_first = per_query[per_query["Query"].isin(first)].groupby("Model", sort=False)[NDCG].mean()
     base = ndcg_first[GAIN_BASELINE]
     gain = pd.DataFrame({
-        f"Mean {ncol} (first {len(first)} queries)": ndcg_first,
+        f"Mean {NDCG} (first {len(first)} queries)": ndcg_first,
         f"Gain (%) vs {GAIN_BASELINE}": (ndcg_first - base) / base * 100 if base > 0 else np.nan,
     })
 
     return dict(idx=idx, queries=queries, qrels=qrels, docs=docs, qids=qids,
                 model_names=[n for n, _ in models], per_query=per_query,
-                summary=summary, gain=gain, scores=scores, curves=curves)
+                summary=summary, gain=gain, scores=scores, curves=curves, mean_interp=mean_interp)
 
 
-# ------------------------------------------------------------------
-# Plot helpers (return matplotlib figures)
-# ------------------------------------------------------------------
-def bar_fig(values, title, fmt="{:.3f}", signed=False):
-    """Horizontal bars sorted best to worst, value at the end of each bar."""
+# Plotting -----------------------
+def bar_chart(values, title, fmt="{:.3f}", signed=False):
     values = values.sort_values(ascending=False)
-    labels = [SHORT_NAMES.get(n, n) for n in values.index]
-    vals = values.values.astype(float)
-    colors = [NEG_COLOR if (signed and v < 0) else BAR_COLOR for v in vals]
-
     fig, ax = plt.subplots(figsize=(9, 5))
-    y = np.arange(len(vals))
-    ax.barh(y, vals, height=0.62, color=colors, zorder=3)
-    ax.set_yticks(y)
-    ax.set_yticklabels(labels, fontsize=10, color="#555555")
+    ax.barh([SHORT_NAMES.get(n, n) for n in values.index], values.values.astype(float),
+            color=[NEG_COLOR if signed and v < 0 else BAR_COLOR for v in values], zorder=3)
+    ax.bar_label(ax.containers[0], labels=[fmt.format(v) for v in values], padding=3, fontsize=9)
     ax.invert_yaxis()
-    span = max(abs(vals).max(), 1e-9)
-    pad = span * 0.012
-    for yi, v in zip(y, vals):
-        ax.text(v + (pad if v >= 0 else -pad), yi, fmt.format(v), va="center",
-                ha="left" if v >= 0 else "right", fontsize=10, color="#222222")
-    lo = min(vals.min(), 0) if signed else 0
-    hi = max(vals.max(), 0)
-    ax.set_xlim(lo - (span * 0.12 if lo < 0 else 0), hi + span * 0.14)
+    ax.margins(x=0.12)
     ax.xaxis.grid(True, color="#e3e3e3", zorder=0)
-    ax.set_axisbelow(True)
-    ax.tick_params(axis="y", length=0)
-    for side in ("top", "right"):
-        ax.spines[side].set_visible(False)
-    for side in ("left", "bottom"):
-        ax.spines[side].set_color("#bbbbbb")
+    ax.spines[["top", "right"]].set_visible(False)
     if signed:
-        ax.axvline(0, color="#888888", linewidth=0.9, zorder=4)
-    ax.set_title(title, loc="left", fontsize=14, color="#222222", pad=12)
-    fig.tight_layout()
-    return fig
-
-
-def curve_fig(series, title, ylabel, interpolated):
-    """series: {model: (x, y)} ; x = recall (or the 11 recall points)."""
-    cmap = plt.get_cmap("tab20").colors
-    fig, ax = plt.subplots(figsize=(7, 5))
-    for i, (name, (x, y)) in enumerate(series.items()):
-        ax.plot(x, y, label=SHORT_NAMES.get(name, name), color=cmap[i % 20],
-                linestyle=["-", "--", "-.", ":"][(i // 10) % 4], linewidth=1.8,
-                marker="o" if interpolated else None, markersize=3)
-    ax.set_xlabel("Recall")
-    ax.set_ylabel(ylabel)
-    ax.set_xlim(0, 1)
-    ax.set_ylim(0, 1.05)
-    ax.grid(alpha=0.3)
+        ax.axvline(0, color="#888888", linewidth=0.9)
     ax.set_title(title, loc="left", fontsize=13)
-    if series:
-        ax.legend(fontsize=8, loc="upper right")
     fig.tight_layout()
-    return fig
-
-
-def show(fig):
     st.pyplot(fig)
     plt.close(fig)
 
 
-# ------------------------------------------------------------------
-# Page
-# ------------------------------------------------------------------
-st.title("MEDLINE - Information Retrieval Systems Evaluation")
+def curve_chart(series, title, ylabel, points=False):
+    colors = plt.get_cmap("tab20").colors
+    fig, ax = plt.subplots(figsize=(7, 5))
+    for i, (name, (x, y)) in enumerate(series.items()):
+        ax.plot(x, y, label=SHORT_NAMES.get(name, name), color=colors[i % 20],
+                linestyle=["-", "--", "-.", ":"][(i // 10) % 4], linewidth=1.8,
+                marker="o" if points else None, markersize=3)
+    ax.set(xlabel="Recall", ylabel=ylabel, xlim=(0, 1), ylim=(0, 1.05))
+    ax.grid(alpha=0.3)
+    ax.set_title(title, loc="left", fontsize=12)
+    if series:
+        ax.legend(fontsize=8, loc="upper right")
+    fig.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
+
+
+def metrics_table(df):
+    st.dataframe(df.style.format("{:.3f}").highlight_max(axis=0, color=HILITE), use_container_width=True)
+
+
+# DATA LOADING ------------------------------------------------
+st.title("Information Retrieval Practical Project")
 
 try:
     D = load_all()
@@ -189,106 +175,93 @@ except FileNotFoundError as e:
              "from the project root (the folder containing `documents/` and `data/`).")
     st.stop()
 
-idx, docs, qids = D["idx"], D["docs"], D["qids"]
-model_names, per_query, summary, gain = D["model_names"], D["per_query"], D["summary"], D["gain"]
+idx, docs, qids, queries = D["idx"], D["docs"], D["qids"], D["queries"]
+model_names, per_query, summary, gain, curves, mean_interp = (
+    D["model_names"], D["per_query"], D["summary"], D["gain"], D["curves"], D["mean_interp"])
 
-# ---- Sidebar: query selection ----
-st.sidebar.header("Query")
-qid = st.sidebar.selectbox(
-    "Select a query (MED.QRY)", qids,
-    format_func=lambda q: f"Q{q} - {D['queries'][q][:55]}...")
-relevant = D["qrels"][qid] & set(idx.doc_ids)
-terms = preprocess(D["queries"][qid])
+# Sidebar: page navigation, query selection --------------------
+PAGES = ["Model Results", "All Models - this query", "All Models - all query", "Precision-Recall curves"]
+page = st.sidebar.radio("Navigation", PAGES)
 
-st.sidebar.markdown("**Query text**")
-st.sidebar.write(D["queries"][qid])
-st.sidebar.markdown("**Processed terms** (stop words removed, Porter stemming)")
-st.sidebar.code(" ".join(terms) if terms else "(empty)")
-st.sidebar.metric("Relevant documents (MED.REL)", len(relevant))
+if page != "All Models - all query":
+    st.sidebar.divider()
+    qid = st.sidebar.selectbox("Query (MED.QRY)", qids,
+                               format_func=lambda q: f"Q{q} - {queries[q][:45]}...")
+    relevant = D["qrels"][qid] & set(idx.doc_ids)
+    terms = preprocess(queries[qid])
+    with st.sidebar.expander("Query details", expanded=True):
+        st.write(queries[qid])
+        st.caption("Processed terms (stop words removed, Porter stemming)")
+        st.code(" ".join(terms) or "(empty)")
+        st.metric("Relevant documents (MED.REL)", len(relevant))
 
-tab_res, tab_q, tab_all, tab_pr = st.tabs(
-    ["Ranked results", "Metrics - this query", "Metrics - all queries", "Precision-Recall curves"])
+st.header(page)
 
-
-# ---- Tab 1: ranked results ----
-with tab_res:
+# Pages ----------------------------------------
+if page == "Model Results":
     c1, c2 = st.columns([2, 1])
-    model = c1.selectbox("Model", model_names, key="res_model")
-    top_k = c2.slider("Documents to display", 5, 50, 20, key="res_k")
+    model = c1.selectbox("Model", model_names)
+    top_k = c2.slider("Documents to display", 5, 50, 20)
 
     row = per_query[(per_query["Model"] == model) & (per_query["Query"] == qid)].iloc[0]
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("P@10", f"{row['P@10']:.3f}")
-    m2.metric("Average precision", f"{row['AP']:.3f}")
-    m3.metric(f"nDCG@{K_DCG}", f"{row[f'nDCG@{K_DCG}']:.3f}")
-    m4.metric("R-Precision", f"{row['R-Precision']:.3f}")
+    shown = ["Precision", "Recall", "F1-Score", "P@5", "P@10",
+             "AP", "R-Precision", "RR", f"DCG@{K_DCG}", NDCG]
+    labels = {"AP": "Average precision", "RR": "Reciprocal rank"}
+    for start in (0, 5):
+        for col, key in zip(st.columns(5), shown[start:start + 5]):
+            col.metric(labels.get(key, key), f"{row[key]:.3f}")
 
     ranked = rank_docs(idx, D["scores"][(model, qid)], top_k=top_k)
-    table = pd.DataFrame([{
-        "Rank": i + 1, "Doc": d, "Score": round(s, 4),
-        "Relevant": "yes" if d in relevant else "",
-        "Abstract": docs.get(d, "")[:230] + ("..." if len(docs.get(d, "")) > 230 else ""),
-    } for i, (d, s) in enumerate(ranked)])
-    styled = table.style.apply(
-        lambda r: ["background-color: #d9f2d9"] * len(r) if r["Relevant"] == "yes" else [""] * len(r),
-        axis=1)
-    st.caption("Rows highlighted in green are relevant according to MED.REL.")
-    st.dataframe(styled, hide_index=True)
+    table = pd.DataFrame({
+        "Rank": range(1, len(ranked) + 1),
+        "Doc": [d for d, _ in ranked],
+        "Score": [round(s, 4) for _, s in ranked],
+        "Relevant": ["yes" if d in relevant else "no" for d, _ in ranked],
+        "Abstract": [docs.get(d, "")[:230] + ("..." if len(docs.get(d, "")) > 230 else "") for d, _ in ranked],
+    })
+    st.dataframe(table.style.apply(
+        lambda r: [f"background-color: {HILITE}" if r["Relevant"] == "yes" else ""] * len(r), axis=1),
+        hide_index=True, use_container_width=True)
 
     with st.expander("Read a full document"):
-        pick = st.selectbox("Document", [d for d, _ in ranked], key="res_doc")
+        pick = st.selectbox("Document", [d for d, _ in ranked])
         st.write(docs.get(pick, ""))
 
-
-# ---- Tab 2: metrics for the selected query ----
-with tab_q:
+elif page == "All Models - this query":
     st.subheader(f"All models on Q{qid}")
-    q_table = per_query[per_query["Query"] == qid].set_index("Model").drop(columns=["Query", "#Relevant"])
-    st.dataframe(q_table.style.format("{:.3f}").highlight_max(axis=0, color="#d9f2d9"))
-    metric_q = st.selectbox("Metric to plot", list(q_table.columns), key="q_metric",
-                            index=list(q_table.columns).index(f"nDCG@{K_DCG}"))
-    show(bar_fig(q_table[metric_q], f"{metric_q} - Q{qid}"))
+    q_table = per_query[per_query["Query"] == qid].set_index("Model").drop(columns="Query")
+    metrics_table(q_table)
+    metric = st.selectbox("Metric to plot", list(q_table.columns), index=list(q_table.columns).index(NDCG))
+    bar_chart(q_table[metric], f"{metric} - Q{qid}")
 
-
-# ---- Tab 3: metrics averaged over all queries ----
-with tab_all:
+elif page == "All Models - all query":
     st.subheader(f"Mean over the {len(qids)} queries")
-    st.dataframe(summary.style.format("{:.3f}").highlight_max(axis=0, color="#d9f2d9"))
-    metric_all = st.selectbox("Metric to plot", list(summary.columns), key="all_metric",
-                              index=list(summary.columns).index("MAP"))
-    show(bar_fig(summary[metric_all], metric_all))
+    metrics_table(summary)
+    metric = st.selectbox("Metric to plot", list(summary.columns), index=list(summary.columns).index("MAP"))
+    bar_chart(summary[metric], metric)
 
-    st.subheader(f"Gain (%) on nDCG@{K_DCG} - first {GAIN_N_QUERIES} queries")
-    st.dataframe(gain.style.format("{:.3f}"))
-    show(bar_fig(gain.iloc[:, 1], f"Gain (%) vs {GAIN_BASELINE}", fmt="{:+.1f}%", signed=True))
+    st.subheader(f"Gain (%) on {NDCG} - first {GAIN_N_QUERIES} queries (I1-I{GAIN_N_QUERIES})")
+    st.dataframe(gain.style.format("{:.3f}"), use_container_width=True)
+    bar_chart(gain.iloc[:, 1], f"Gain (%) vs {GAIN_BASELINE}", fmt="{:+.1f}%", signed=True)
 
-
-# ---- Tab 4: Precision-Recall curves ----
-with tab_pr:
-    default = [m for m in ("VSM (Cosine)", "BM25 (k1=1.2, b=0.75)", "LM - Dirichlet", "LTR (Ranking SVM)")
-               if m in model_names]
-    chosen = st.multiselect("Models to compare", model_names, default=default, key="pr_models")
+else:  # Precision-Recall curves
+    defaults = [m for m in ("VSM (Cosine)", "BM25 (k1=1.2, b=0.75)", "LM - Dirichlet", "LTR (Ranking SVM)")
+                if m in model_names]
+    chosen = st.multiselect("Models to compare", model_names, default=defaults)
 
     st.subheader(f"Query Q{qid}")
     left, right = st.columns(2)
     with left:
-        show(curve_fig({m: D["curves"][(m, qid)][:2] for m in chosen},
-                       "Precision-Recall curve", "Precision", interpolated=False))
+        curve_chart({m: curves[(m, qid)][:2] for m in chosen}, "Precision-Recall curve", "Precision")
     with right:
-        show(curve_fig({m: (RECALL_POINTS, D["curves"][(m, qid)][2]) for m in chosen},
-                       "Interpolated Precision-Recall (11 points)", "Interpolated precision",
-                       interpolated=True))
+        curve_chart({m: (RECALL_POINTS, curves[(m, qid)][2]) for m in chosen},
+                    "Interpolated Precision-Recall (11 points)", "Interpolated precision", points=True)
 
     st.subheader(f"Mean over the {len(qids)} queries")
+    mean_raw = {m: tuple(np.mean([curves[(m, q)][i] for q in qids], axis=0) for i in (0, 1)) for m in chosen}
+    mean_interp_curves = {m: (RECALL_POINTS, mean_interp[m]) for m in chosen}
     left, right = st.columns(2)
-    mean_raw, mean_interp = {}, {}
-    for m in chosen:
-        recs = np.mean([D["curves"][(m, q)][0] for q in qids], axis=0)
-        precs = np.mean([D["curves"][(m, q)][1] for q in qids], axis=0)
-        mean_raw[m] = (recs, precs)
-        mean_interp[m] = (RECALL_POINTS, np.mean([D["curves"][(m, q)][2] for q in qids], axis=0))
     with left:
-        show(curve_fig(mean_raw, "Mean Precision-Recall curve", "Precision", interpolated=False))
+        curve_chart(mean_raw, "Mean Precision-Recall curve", "Precision")
     with right:
-        show(curve_fig(mean_interp, "Mean interpolated Precision-Recall", "Interpolated precision",
-                       interpolated=True))
+        curve_chart(mean_interp_curves, "Mean interpolated Precision-Recall", "Interpolated precision", points=True)
