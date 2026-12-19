@@ -1,30 +1,4 @@
-"""
-ltr.py - Learning to Rank (Extra Bonus)
-
-Approach : PAIRWISE
-Model    : Ranking SVM (linear SVM trained on pairs of documents)
-
-Principle
-    For a query, take a relevant document d+ and a non-relevant document d-.
-    The model must score d+ higher than d-, i.e.   w . x(d+) > w . x(d-)
-    which is a classification problem on the difference vector  x(d+) - x(d-).
-    A linear SVM (squared hinge loss, no intercept) is trained on these differences;
-    half of the pairs are sign-flipped (label -1) so both classes are balanced.
-    Ranking = sort documents by  w . x(d)  (the learned weights are readable).
-
-Features of a (query, document) pair (11 in total, all scaled to [0, 1]):
-    - score of each of the 9 base models that do NOT use relevance judgments
-      (VSM, LSI, BIR, Extended BIR, BM25, LM MLE / Add-1 / Jelinek-Mercer / Dirichlet),
-      min-max normalised inside each query
-    - query-term coverage : fraction of the query terms found in the document
-    - document length (log, divided by the collection maximum)
-
-The "with relevance" models are deliberately NOT used as features: they read the judgments
-of the query being evaluated, which would leak the labels into the training data.
-
-Evaluation protocol: K-fold cross-validation BY QUERY. A query is always ranked by a model
-trained only on the other queries, so the reported results are honest.
-"""
+# PAIRWISE RANKING SVM IMPLEMENTATION
 import numpy as np
 from sklearn.svm import LinearSVC
 
@@ -45,12 +19,6 @@ def _minmax(s):
 class LTR:
     def __init__(self, index, base_models, queries, qrels, n_folds=5, seed=42,
                  C=1.0, pairs_per_query=5000):
-        """
-        base_models : the 9 non-relevance models, in the order of BASE_FEATURE_NAMES
-        queries     : {query_id: raw text};  qrels : {query_id: set(relevant doc ids)}
-        C           : SVM regularisation strength
-        pairs_per_query : number of (relevant, non-relevant) pairs sampled per training query
-        """
         assert len(base_models) == len(BASE_FEATURE_NAMES)
         self.idx = index
         self.base_models = base_models
@@ -71,7 +39,7 @@ class LTR:
         self._cross_validate(n_folds)
         self._fit_final()
 
-    # ---------------- features ----------------
+    # features ----------------
     def features(self, terms):
         cols = [_minmax(np.asarray(m.score(terms), dtype=float)) for m in self.base_models]
         qcols = sorted(set(self.idx.query_cols(terms)))
@@ -79,7 +47,7 @@ class LTR:
         cols += [coverage, self.len_feat]
         return np.column_stack(cols)
 
-    # ---------------- pair construction + training ----------------
+    # pair construction + training ----------------
     def _make_pairs(self, train_qids, rng):
         diffs, labels = [], []
         for q in train_qids:
@@ -89,9 +57,9 @@ class LTR:
                 continue
             p = rng.choice(pos, self.pairs_per_query)
             n = rng.choice(neg, self.pairs_per_query)
-            d = self.X[q][p] - self.X[q][n]            # x(d+) - x(d-)
+            d = self.X[q][p] - self.X[q][n]
             flip = rng.rand(self.pairs_per_query) < 0.5
-            d[flip] *= -1                              # balance the two classes
+            d[flip] *= -1
             diffs.append(d)
             labels.append(np.where(flip, -1, 1))
         return np.vstack(diffs), np.concatenate(labels)
@@ -104,7 +72,6 @@ class LTR:
         return svm.coef_.ravel()                       # weight vector w
 
     def _cross_validate(self, n_folds):
-        """Out-of-fold scores: every query is scored by a model that never saw it."""
         rng = np.random.RandomState(self.seed)
         order = list(self.qids)
         rng.shuffle(order)
@@ -119,15 +86,13 @@ class LTR:
             print(f"  LTR fold {k}/{n_folds} done ({len(train_qids)} train / {len(test_qids)} test queries)")
 
     def _fit_final(self):
-        """Model trained on ALL queries: used to rank new queries (e.g. typed in a UI)."""
         self.w = self._fit(self.qids)
 
-    # ---------------- ranking ----------------
+    # ranking ----------------
     def score(self, terms, qid=None):
-        if qid in self.oof:                      # evaluation: out-of-fold scores
+        if qid in self.oof:
             return self.oof[qid]
-        return self.features(terms) @ self.w     # new query
+        return self.features(terms) @ self.w 
 
     def feature_weights(self):
-        """Learned SVM weights (features are all on a [0, 1] scale, so they are comparable)."""
         return dict(zip(self.feature_names, self.w))

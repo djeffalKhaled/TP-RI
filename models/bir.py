@@ -1,26 +1,8 @@
-"""
-bir.py - Probabilistic models
-  - Classic BIR (Binary Independence Retrieval), without / with relevance data
-  - Extended BIR, without / with relevance data
-  - BM25 (k1=1.2, b=0.75)
-
-Notation: N = #docs, n_t = #docs containing t, S = #relevant docs for the query,
-s_t = #relevant docs containing t.
-"""
 import numpy as np
 from models.indexation import Index, read_queries, read_qrels, preprocess, rank_docs
 
 
 class BIR:
-    """
-    Classic BIR: RSV(d,q) = sum_{t in q ∩ d} c_t      (binary document representation)
-
-    Without relevance data (p_t = 0.5):
-        c_t = log( (N - n_t + 0.5) / (n_t + 0.5) )
-    With relevance data (Robertson / Sparck Jones, +0.5 smoothing):
-        c_t = log( [(s_t+0.5)/(S-s_t+0.5)] / [(n_t-s_t+0.5)/(N-n_t-S+s_t+0.5)] )
-    """
-
     def __init__(self, index, qrels=None, use_relevance=False):
         self.idx = index
         self.qrels = qrels or {}
@@ -52,13 +34,6 @@ class BIR:
 
 
 class ExtendedBIR(BIR):
-    """
-    Extended BIR: same c_t as the classic BIR, but the binary document
-    representation is replaced by a normalised term frequency
-        w_td = tf(t,d) / max_tf(d)
-    RSV(d,q) = sum_{t in q} w_td * c_t
-    """
-
     def __init__(self, index, qrels=None, use_relevance=False):
         super().__init__(index, qrels, use_relevance)
         self.name = "Extended BIR " + ("with relevance" if use_relevance else "without relevance")
@@ -71,12 +46,6 @@ class ExtendedBIR(BIR):
 
 
 class BM25:
-    """
-    BM25 with k1 = 1.2, b = 0.75, binary query weights
-        idf(t) = log(1 + (N - n_t + 0.5) / (n_t + 0.5))
-        RSV    = sum_t idf(t) * tf (k1+1) / ( tf + k1 (1 - b + b |d|/avgdl) )
-    """
-
     def __init__(self, index, k1=1.2, b=0.75):
         self.idx, self.k1, self.b = index, k1, b
         self.name = f"BM25 (k1={k1}, b={b})"

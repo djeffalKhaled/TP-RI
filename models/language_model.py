@@ -1,17 +1,3 @@
-"""
-language_model.py - Query Likelihood language models
-    score(d, q) = sum_{t in q} count(t,q) * log P(t | d)       (log-domain)
-
-Models:
-  - MLE                 P(t|d) = tf / |d|
-  - Add-1 (Laplace)     P(t|d) = (tf + 1) / (|d| + |V|)
-  - Jelinek-Mercer      P(t|d) = (1 - lam) * tf/|d| + lam * P(t|C)       (lam = 0.2)
-  - Dirichlet           P(t|d) = (tf + mu * P(t|C)) / (|d| + mu)
-where P(t|C) = cf(t) / |C|.
-
-MLE gives P = 0 for unseen terms (log 0 = -inf). To keep scores comparable,
-probabilities are floored at EPS, so documents matching more query terms still rank higher.
-"""
 import numpy as np
 from models.indexation import Index, read_queries, preprocess, rank_docs
 
@@ -32,13 +18,13 @@ class LanguageModel:
             "dirichlet": f"LM - Dirichlet (mu={self.mu:.1f})",
         }
         self.name = names[smoothing]
-        self.p_coll = index.cf / index.total_terms           # P(t|C)
+        self.p_coll = index.cf / index.total_terms
 
     def _prob(self, cols):
         idx = self.idx
-        tf = idx.TF[:, cols]                                  # N x q
-        dl = idx.doc_len[:, None]                             # N x 1
-        pc = self.p_coll[cols][None, :]                       # 1 x q
+        tf = idx.TF[:, cols]
+        dl = idx.doc_len[:, None]
+        pc = self.p_coll[cols][None, :]
         with np.errstate(divide="ignore", invalid="ignore"):
             if self.smoothing == "mle":
                 p = np.where(dl > 0, tf / dl, 0.0)
