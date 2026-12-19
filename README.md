@@ -1,6 +1,6 @@
 # Information Retrieval – IR Systems Evaluation
 ## About
-Implementation and evaluation of multiple Information Retrieval models using the **MEDLINE dataset**, comparing their performance through standard IR evaluation metrics.
+Implementation and evaluation of multiple Information Retrieval models using the **MEDLINE dataset**, comparing their performance through IR evaluation metrics.
 
 ## Features
 - Text preprocessing, indexing, TF-IDF and inverted index.
@@ -16,6 +16,3 @@ Python, NLTK, NumPy, Scikit-learn, Matplotlib, Streamlit.
 ```bash
 streamlit run StreamlitUI.py
 ```
-
-**Dataset:** 
-MED.ALL, MED.QRY and MED.REL.
